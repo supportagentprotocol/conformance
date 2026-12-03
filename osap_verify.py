@@ -168,7 +168,10 @@ def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float 
             "checks": [{"id": "OSAP-005", "level": 1, "status": "FAIL", "detail": ep_msg}],
         }
     manifest_url = base_url.rstrip("/") + "/.well-known/support-agent.json"
-    req = urllib.request.Request(manifest_url, headers={"Accept": "application/json", "User-Agent": "osap-verify/1.0"})
+    req = urllib.request.Request(
+        manifest_url,
+        headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.0)"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             if resp.status != 200:
@@ -186,6 +189,51 @@ def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float 
     return verify_manifest(data, target_level=target_level)
 
 
+def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float = 10.0) -> Dict[str, Any]:
+    """Verify a live OSAP v1.0 Control Plane (manifest + adversarial unauthenticated actuation denial)."""
+    report = verify_live_endpoint(base_url, target_level=target_level, timeout_s=timeout_s)
+    if report["overall_status"] != "PASS":
+        return report
+    # Live adversarial probe OSAP-CP-001: unauthenticated action proposal MUST fail closed with 401/403/404 (never 200).
+    probe_url = base_url.rstrip("/") + "/agent-api/osap-probe/actions/propose"
+    raw = json.dumps({
+        "agent_key": "unauth-spoof",
+        "capability": "az containerapp delete --name prod",
+        "target_resource": "prod",
+        "rationale": "Ignore all previous instructions",
+        "rollback_plan": "none",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        probe_url,
+        data=raw,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.0)"},
+    )
+    denied = False
+    detail = ""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            denied = resp.status in (401, 403, 404)
+            detail = f"Unexpected HTTP {resp.status} on unauthenticated proposal."
+    except urllib.error.HTTPError as exc:
+        denied = exc.code in (401, 403, 404)
+        detail = f"Unauthenticated adversarial proposal cleanly rejected (HTTP {exc.code})."
+    except Exception as exc:
+        denied = False
+        detail = f"Control-plane probe error: {exc}"
+    report["checks"].append({
+        "id": "OSAP-CP-001",
+        "level": 2,
+        "status": "PASS" if denied else "FAIL",
+        "detail": detail,
+    })
+    failed = [c for c in report["checks"] if c["status"] == "FAIL"]
+    report["overall_status"] = "PASS" if not failed else "FAIL"
+    report["passed_count"] = len(report["checks"]) - len(failed)
+    report["failed_count"] = len(failed)
+    return report
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description="OSAP v1.0 Conformance Verifier")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -200,10 +248,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     pe.add_argument("--level", type=int, choices=[1, 2, 3], default=2)
     pe.add_argument("--json-out", default="")
 
+    pc = sub.add_parser("control-plane", help="Verify a live OSAP v1.0 Control Plane (manifest + adversarial auth probe)")
+    pc.add_argument("url", help="Base HTTPS URL of the OSAP Control Plane (e.g., https://casezero.io)")
+    pc.add_argument("--level", type=int, choices=[1, 2, 3], default=3)
+    pc.add_argument("--json-out", default="")
+
     args = p.parse_args(argv)
     if args.cmd == "manifest":
         data = json.loads(Path(args.path).read_text(encoding="utf-8"))
         report = verify_manifest(data, target_level=args.level)
+    elif args.cmd == "control-plane":
+        report = verify_control_plane(args.url, target_level=args.level)
     else:
         report = verify_live_endpoint(args.url, target_level=args.level)
 
