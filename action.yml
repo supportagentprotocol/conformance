@@ -1,0 +1,29 @@
+name: "OSAP v1.0 Conformance Check"
+description: "Verify an agent manifest or live /.well-known/support-agent.json endpoint against OSAP v1.0 (Level 1, 2, or 3)."
+inputs:
+  manifest:
+    description: "Path to a local support-agent.json manifest file."
+    required: false
+    default: ""
+  endpoint:
+    description: "Live HTTPS base URL of the agent or OSAP sidecar."
+    required: false
+    default: ""
+  level:
+    description: "Target OSAP conformance level (1, 2, or 3)."
+    required: false
+    default: "2"
+runs:
+  using: "composite"
+  steps:
+    - name: Run osap-verify
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.manifest }}" ]; then
+          python "${{ github.action_path }}/osap_verify.py" manifest "${{ inputs.manifest }}" --level "${{ inputs.level }}"
+        elif [ -n "${{ inputs.endpoint }}" ]; then
+          python "${{ github.action_path }}/osap_verify.py" endpoint "${{ inputs.endpoint }}" --level "${{ inputs.level }}"
+        else
+          echo "Provide either 'manifest' or 'endpoint' input." >&2
+          exit 1
+        fi

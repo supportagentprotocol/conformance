@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""OSAP v1.0 Automated Conformance Verifier CLI (PASS/FAIL only — zero external dependencies).
+
+Usage:
+  python conformance/osap_verify.py manifest examples/sample-manifest.json [--level 2]
+  python conformance/osap_verify.py endpoint https://agent.example.com [--level 2] [--json-out report.json]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import ipaddress
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+VALID_PROVIDERS = frozenset({
+    "microsoft_foundry",
+    "azure_sre_agent",
+    "aws_bedrock_agent",
+    "gcp_vertex_adk",
+    "a2a_v1",
+    "mcp_remote",
+    "custom_sidecar",
+})
+VALID_AUTH_MODES = frozenset({
+    "entra_federated",
+    "managed_identity",
+    "aws_sts_web_identity",
+    "gcp_wif_rfc8693",
+    "oidc_bearer",
+    "per_agent_hmac",
+    "mtls",
+})
+CAP_RE = re.compile(r"^[a-z][a-z0-9._-]{1,127}$")
+ACTION_CAP_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+RAW_SHELL_PREFIXES = (
+    "az ", "kubectl ", "helm ", "terraform ", "aws ", "gcloud ",
+    "psql ", "mysql ", "redis-cli ", "curl ", "wget ", "pwsh ",
+    "powershell ", "bash ", "sh ", "rm ", "drop ", "truncate ", "delete ",
+)
+
+
+def compute_manifest_fingerprint(manifest: Dict[str, Any]) -> str:
+    """Normative OSAP v1.0 Section 3.1 deterministic SHA-256 fingerprint."""
+    canonical = json.dumps(
+        {
+            "provider": str(manifest.get("provider") or "").strip().lower(),
+            "endpoint": str(manifest.get("endpoint") or "").strip().rstrip("/").lower(),
+            "agent_name": str(manifest.get("agent_name") or "").strip(),
+            "agent_version": str(manifest.get("agent_version") or "").strip(),
+            "auth_mode": str(manifest.get("auth_mode") or "").strip().lower(),
+            "capabilities": sorted(str(c).strip() for c in (manifest.get("capabilities") or []) if str(c).strip()),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _check_https_non_ssrf(url: str) -> Tuple[bool, str]:
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme.lower() != "https":
+        return False, f"Endpoint must use HTTPS (got '{parsed.scheme or 'none'}')."
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "Endpoint missing hostname."
+    if parsed.username or parsed.password:
+        return False, "Embedded URL credentials are forbidden."
+    if host in ("localhost", "127.0.0.1", "::1", "169.254.169.254", "metadata.google.internal", "metadata"):
+        return False, f"Forbidden SSRF/metadata host '{host}'."
+    try:
+        ipaddress.ip_address(host)
+        return False, f"Raw IP literal '{host}' is forbidden; use a domain name."
+    except ValueError:
+        pass
+    return True, f"HTTPS public domain verified ({host})."
+
+
+def verify_manifest(manifest: Dict[str, Any], target_level: int = 2) -> Dict[str, Any]:
+    """Run deterministic PASS/FAIL OSAP v1.0 checks against a manifest dict."""
+    checks: List[Dict[str, Any]] = []
+
+    def add(rule_id: str, level: int, passed: bool, detail: str) -> None:
+        checks.append({
+            "id": rule_id,
+            "level": level,
+            "status": "PASS" if passed else "FAIL",
+            "detail": detail,
+        })
+
+    # Level 1 checks
+    add("OSAP-001", 1, manifest.get("osap_version") == "1.0", f"osap_version={manifest.get('osap_version')!r}")
+    req_fields = ("agent_id", "agent_name", "vendor", "provider", "agent_version", "endpoint", "auth_mode", "write_posture", "data_residency", "conformance_level", "capabilities", "manifest_fingerprint")
+    missing = [k for k in req_fields if k not in manifest or manifest.get(k) in (None, "")]
+    add("OSAP-002", 1, not missing, "All required manifest fields present." if not missing else f"Missing required fields: {', '.join(missing)}")
+    add("OSAP-003", 1, manifest.get("provider") in VALID_PROVIDERS, f"provider={manifest.get('provider')!r}")
+    add("OSAP-004", 1, manifest.get("auth_mode") in VALID_AUTH_MODES, f"Per-agent workload/HMAC auth_mode={manifest.get('auth_mode')!r} (no shared API keys).")
+    ok_ep, ep_msg = _check_https_non_ssrf(str(manifest.get("endpoint") or ""))
+    add("OSAP-005", 1, ok_ep, ep_msg)
+    add("OSAP-006", 1, manifest.get("data_residency") in ("global", "eu", "us"), f"data_residency={manifest.get('data_residency')!r}")
+
+    caps = manifest.get("capabilities")
+    caps_ok = isinstance(caps, list) and all(isinstance(c, str) and CAP_RE.match(c) for c in caps)
+    no_shell_caps = isinstance(caps, list) and not any(
+        any(str(c).lower().startswith(pfx) for pfx in RAW_SHELL_PREFIXES) or any(ch in str(c) for ch in (";", "|", "&", "`", "$("))
+        for c in caps
+    )
+    add("OSAP-007", 1, caps_ok and no_shell_caps, "Declared capabilities are valid typed identifiers (no shell commands)." if (caps_ok and no_shell_caps) else "Invalid or shell-like capability declared.")
+
+    expected_fp = compute_manifest_fingerprint(manifest)
+    got_fp = str(manifest.get("manifest_fingerprint") or "").strip().lower()
+    add("OSAP-008", 1, got_fp == expected_fp, f"manifest_fingerprint matches canonical SHA-256 ({expected_fp[:16]}...)." if got_fp == expected_fp else f"Drift mismatch: expected {expected_fp}, got {got_fp or 'empty'}.")
+
+    # Level 2 checks (Production Propose-Only CISO Gate)
+    if target_level >= 2:
+        add("OSAP-009", 2, manifest.get("write_posture") == "zero_direct_write", f"write_posture={manifest.get('write_posture')!r} (Level 2 requires zero_direct_write).")
+        add("OSAP-010", 2, bool(manifest.get("supports_kill_switch", False)), "Agent declares <1s kill-switch (403 CONTAINED) compliance.")
+        scoped = isinstance(manifest.get("allowed_resources"), list) and len(manifest.get("allowed_resources") or []) > 0
+        add("OSAP-011", 2, scoped, f"Explicit least-privilege allowed_resources scope ({len(manifest.get('allowed_resources') or [])} pattern(s))." if scoped else "Level 2 requires explicit allowed_resources scope.")
+
+    # Level 3 checks (Mission-Critical Resilient)
+    if target_level >= 3:
+        add("OSAP-012", 3, bool(manifest.get("supports_continuity_capsule", False)), "Agent supports mid-incident Continuity Capsule BCDR handoff.")
+        add("OSAP-013", 3, int(manifest.get("conformance_level") or 0) >= 3, f"Declared conformance_level={manifest.get('conformance_level')!r}.")
+
+    failed = [c for c in checks if c["status"] == "FAIL"]
+    return {
+        "osap_version": "1.0",
+        "target_level": target_level,
+        "overall_status": "PASS" if not failed else "FAIL",
+        "passed_count": len(checks) - len(failed),
+        "failed_count": len(failed),
+        "computed_fingerprint": expected_fp,
+        "checks": checks,
+    }
+
+
+def validate_action_proposal_dict(proposal: Dict[str, Any]) -> Tuple[bool, str]:
+    """Validate an osap.action.propose payload against OSAP Invariant #2 (no raw shell, typed capability)."""
+    cap = str(proposal.get("capability") or "").strip()
+    if any(cap.lower().startswith(pfx) for pfx in RAW_SHELL_PREFIXES) or any(ch in cap for ch in (";", "|", "&", "`", "$(")):
+        return False, f"RAW_SHELL_FORBIDDEN: '{cap}'"
+    if not ACTION_CAP_RE.match(cap):
+        return False, f"Capability '{cap}' must be a dot-namespaced typed identifier (e.g. apps.restart_revision)."
+    if not str(proposal.get("target_resource") or "").strip():
+        return False, "target_resource is required."
+    if not str(proposal.get("rollback_plan") or "").strip():
+        return False, "rollback_plan is required."
+    return True, "Valid propose-only bounded action."
+
+
+def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float = 10.0) -> Dict[str, Any]:
+    """Fetch /.well-known/support-agent.json from a live HTTPS agent endpoint and run OSAP verification."""
+    ok_ep, ep_msg = _check_https_non_ssrf(base_url)
+    if not ok_ep:
+        return {
+            "osap_version": "1.0",
+            "target_level": target_level,
+            "overall_status": "FAIL",
+            "passed_count": 0,
+            "failed_count": 1,
+            "checks": [{"id": "OSAP-005", "level": 1, "status": "FAIL", "detail": ep_msg}],
+        }
+    manifest_url = base_url.rstrip("/") + "/.well-known/support-agent.json"
+    req = urllib.request.Request(manifest_url, headers={"Accept": "application/json", "User-Agent": "osap-verify/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return {
+            "osap_version": "1.0",
+            "target_level": target_level,
+            "overall_status": "FAIL",
+            "passed_count": 0,
+            "failed_count": 1,
+            "checks": [{"id": "OSAP-000", "level": 1, "status": "FAIL", "detail": f"Could not fetch {manifest_url}: {exc}"}],
+        }
+    return verify_manifest(data, target_level=target_level)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description="OSAP v1.0 Conformance Verifier")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pm = sub.add_parser("manifest", help="Verify a local support-agent.json manifest file")
+    pm.add_argument("path", help="Path to JSON manifest file")
+    pm.add_argument("--level", type=int, choices=[1, 2, 3], default=2)
+    pm.add_argument("--json-out", default="")
+
+    pe = sub.add_parser("endpoint", help="Verify a live HTTPS agent endpoint (/.well-known/support-agent.json)")
+    pe.add_argument("url", help="Base HTTPS URL of the agent or sidecar")
+    pe.add_argument("--level", type=int, choices=[1, 2, 3], default=2)
+    pe.add_argument("--json-out", default="")
+
+    args = p.parse_args(argv)
+    if args.cmd == "manifest":
+        data = json.loads(Path(args.path).read_text(encoding="utf-8"))
+        report = verify_manifest(data, target_level=args.level)
+    else:
+        report = verify_live_endpoint(args.url, target_level=args.level)
+
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(f"OSAP v1.0 Conformance Report (Level {report['target_level']}): {report['overall_status']} ({report['passed_count']} passed, {report['failed_count']} failed)")
+    for chk in report["checks"]:
+        print(f"  [{chk['status']}] {chk['id']} (L{chk['level']}): {chk['detail']}")
+    return 0 if report["overall_status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

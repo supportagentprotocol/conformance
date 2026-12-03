@@ -1,0 +1,32 @@
+{
+  "osap_version": "1.0",
+  "agent_id": "contoso.orders-sre-analyst",
+  "agent_name": "orders-sre-analyst",
+  "vendor": "Contoso Cloud SRE",
+  "provider": "microsoft_foundry",
+  "agent_version": "1.0.0",
+  "endpoint": "https://contoso-foundry.services.ai.azure.com/api/projects/orders-prod",
+  "auth_mode": "entra_federated",
+  "oidc_identity": {
+    "issuer": "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0",
+    "subject": "00000000-0000-0000-0000-000000000001",
+    "audience": "api://osap-control-plane"
+  },
+  "write_posture": "zero_direct_write",
+  "data_residency": "global",
+  "conformance_level": 3,
+  "specialty": "Orders API latency, database connection pool drift, and bounded container remediation proposals.",
+  "allowed_resources": [
+    "orders-*",
+    "checkout-*"
+  ],
+  "capabilities": [
+    "apps.diff_env_config",
+    "apps.probe_health",
+    "apps.restart_revision",
+    "apps.update_env_vars"
+  ],
+  "supports_kill_switch": true,
+  "supports_continuity_capsule": true,
+  "manifest_fingerprint": "7e01a081178595a5ce9c81bdb60a3f776721060407d0a4a2fb108b422afa2374"
+}
