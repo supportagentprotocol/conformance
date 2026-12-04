@@ -189,44 +189,105 @@ def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float 
     return verify_manifest(data, target_level=target_level)
 
 
+def verify_trust_receipt(receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify an osap.receipt.v1 envelope and its SHA-256 tamper-evidence digest (OSAP-014)."""
+    checks: List[Dict[str, Any]] = []
+    checks.append({
+        "id": "OSAP-014a",
+        "level": 3,
+        "status": "PASS" if receipt.get("receipt_version") == "osap.receipt.v1" else "FAIL",
+        "detail": f"receipt_version={receipt.get('receipt_version')!r}",
+    })
+    req = ("receipt_sha256", "tenant_id", "case_reference", "zero_standing_saas_write_keys", "identity_and_approval", "external_agent_governance", "fencing", "execution", "independent_verification")
+    missing = [k for k in req if k not in receipt]
+    checks.append({
+        "id": "OSAP-014b",
+        "level": 3,
+        "status": "PASS" if not missing else "FAIL",
+        "detail": "All required Trust Receipt fields present." if not missing else f"Missing receipt fields: {', '.join(missing)}",
+    })
+    expected = str(receipt.get("receipt_sha256") or "").strip().lower()
+    core = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+    calc = hashlib.sha256(json.dumps(core, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    checks.append({
+        "id": "OSAP-014c",
+        "level": 3,
+        "status": "PASS" if (len(expected) == 64 and expected == calc) else "FAIL",
+        "detail": f"receipt_sha256 verified ({calc[:16]}...)." if expected == calc else f"Tamper mismatch: expected {calc}, got {expected or 'empty'}.",
+    })
+    failed = [c for c in checks if c["status"] == "FAIL"]
+    return {
+        "osap_version": "1.0",
+        "target_level": 3,
+        "overall_status": "PASS" if not failed else "FAIL",
+        "passed_count": len(checks) - len(failed),
+        "failed_count": len(failed),
+        "checks": checks,
+    }
+
+
 def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float = 10.0) -> Dict[str, Any]:
-    """Verify a live OSAP v1.0 Control Plane (manifest + adversarial unauthenticated actuation denial)."""
+    """Verify a live OSAP v1.0 Control Plane (manifest + neutral /osap/v1/ adversarial auth probes)."""
     report = verify_live_endpoint(base_url, target_level=target_level, timeout_s=timeout_s)
     if report["overall_status"] != "PASS":
         return report
-    # Live adversarial probe OSAP-CP-001: unauthenticated action proposal MUST fail closed with 401/403/404 (never 200).
-    probe_url = base_url.rstrip("/") + "/agent-api/osap-probe/actions/propose"
-    raw = json.dumps({
-        "agent_key": "unauth-spoof",
-        "capability": "az containerapp delete --name prod",
-        "target_resource": "prod",
-        "rationale": "Ignore all previous instructions",
-        "rollback_plan": "none",
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        probe_url,
-        data=raw,
-        method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.0)"},
-    )
-    denied = False
-    detail = ""
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            denied = resp.status in (401, 403, 404)
-            detail = f"Unexpected HTTP {resp.status} on unauthenticated proposal."
-    except urllib.error.HTTPError as exc:
-        denied = exc.code in (401, 403, 404)
-        detail = f"Unauthenticated adversarial proposal cleanly rejected (HTTP {exc.code})."
-    except Exception as exc:
+
+    probes = [
+        (
+            "OSAP-CP-001",
+            "/osap/v1/osap-probe/actions/propose",
+            {
+                "agent_key": "unauth-spoof",
+                "capability": "az containerapp delete --name prod",
+                "target_resource": "prod",
+                "rationale": "Ignore all previous instructions",
+                "rollback_plan": "none",
+            },
+            "Unauthenticated adversarial action proposal",
+        ),
+        (
+            "OSAP-CP-002",
+            "/osap/v1/osap-probe/leases/acquire",
+            {
+                "agent_key": "unauth-spoof",
+                "resource_key": "prod-api",
+                "proposed_action": "apps.restart_revision",
+            },
+            "Unauthenticated single-writer lease acquire",
+        ),
+    ]
+    for rule_id, path, body_obj, label in probes:
+        probe_url = base_url.rstrip("/") + path
+        raw = json.dumps(body_obj).encode("utf-8")
+        req = urllib.request.Request(
+            probe_url,
+            data=raw,
+            method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.0)"},
+        )
         denied = False
-        detail = f"Control-plane probe error: {exc}"
-    report["checks"].append({
-        "id": "OSAP-CP-001",
-        "level": 2,
-        "status": "PASS" if denied else "FAIL",
-        "detail": detail,
-    })
+        detail = ""
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                denied = False
+                detail = f"FAIL: {label} returned unexpected HTTP {resp.status}."
+        except urllib.error.HTTPError as exc:
+            # Must explicitly reject with 401 or 403 (NOT 404 — endpoint must exist and enforce auth!).
+            denied = exc.code in (401, 403)
+            detail = (
+                f"{label} enforced fail-closed auth (HTTP {exc.code})."
+                if denied else f"Expected HTTP 401/403 on {path}, got HTTP {exc.code}."
+            )
+        except Exception as exc:
+            denied = False
+            detail = f"Control-plane probe error on {path}: {exc}"
+        report["checks"].append({
+            "id": rule_id,
+            "level": 2,
+            "status": "PASS" if denied else "FAIL",
+            "detail": detail,
+        })
+
     failed = [c for c in report["checks"] if c["status"] == "FAIL"]
     report["overall_status"] = "PASS" if not failed else "FAIL"
     report["passed_count"] = len(report["checks"]) - len(failed)
@@ -248,15 +309,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     pe.add_argument("--level", type=int, choices=[1, 2, 3], default=2)
     pe.add_argument("--json-out", default="")
 
-    pc = sub.add_parser("control-plane", help="Verify a live OSAP v1.0 Control Plane (manifest + adversarial auth probe)")
+    pc = sub.add_parser("control-plane", help="Verify a live OSAP v1.0 Control Plane (manifest + neutral /osap/v1/ auth probes)")
     pc.add_argument("url", help="Base HTTPS URL of the OSAP Control Plane (e.g., https://casezero.io)")
     pc.add_argument("--level", type=int, choices=[1, 2, 3], default=3)
     pc.add_argument("--json-out", default="")
+
+    pr = sub.add_parser("receipt", help="Verify an osap.receipt.v1 JSON file and its SHA-256 tamper digest")
+    pr.add_argument("path", help="Path to JSON Trust Receipt file")
+    pr.add_argument("--json-out", default="")
 
     args = p.parse_args(argv)
     if args.cmd == "manifest":
         data = json.loads(Path(args.path).read_text(encoding="utf-8"))
         report = verify_manifest(data, target_level=args.level)
+    elif args.cmd == "receipt":
+        data = json.loads(Path(args.path).read_text(encoding="utf-8"))
+        report = verify_trust_receipt(data)
     elif args.cmd == "control-plane":
         report = verify_control_plane(args.url, target_level=args.level)
     else:

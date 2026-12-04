@@ -57,6 +57,29 @@ class TestOsapConformance(unittest.TestCase):
         self.assertFalse(bad)
         self.assertIn("RAW_SHELL_FORBIDDEN", msg)
 
+    def test_trust_receipt_sha256_passes_and_detects_tampering(self):
+        import hashlib
+        from osap_verify import verify_trust_receipt
+
+        core = {
+            "receipt_version": "osap.receipt.v1",
+            "tenant_id": "t1",
+            "case_reference": "INC0042",
+            "zero_standing_saas_write_keys": True,
+            "identity_and_approval": {"approver": "jane.smith@contoso.com", "write_auth_mode": "hybrid_obo"},
+            "external_agent_governance": {"consultations_count": 1, "total_egress_redactions": 2, "prompt_injections_quarantined": 0},
+            "fencing": {"highest_fence_version": 3, "competing_writes_blocked": 1},
+            "execution": {"runner_jobs": [], "rollback_tokens": ["rbtok_abc"]},
+            "independent_verification": {"passed": True, "status": "passed", "verified_at": "2026-12-03T00:00:00Z"},
+        }
+        sha = hashlib.sha256(json.dumps(core, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        ok = verify_trust_receipt({**core, "receipt_sha256": sha})
+        self.assertEqual(ok["overall_status"], "PASS", ok)
+
+        tampered = verify_trust_receipt({**core, "zero_standing_saas_write_keys": False, "receipt_sha256": sha})
+        self.assertEqual(tampered["overall_status"], "FAIL")
+        self.assertIn("OSAP-014c", {c["id"] for c in tampered["checks"] if c["status"] == "FAIL"})
+
 
 if __name__ == "__main__":
     unittest.main()
