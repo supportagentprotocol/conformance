@@ -10,6 +10,12 @@ python osap_verify.py manifest sample-manifest.json --level 2
 
 # Verify a live HTTPS agent or sidecar (/.well-known/support-agent.json)
 python osap_verify.py endpoint https://agent.example.com --level 2 --json-out report.json
+
+# Verify a live OSAP v1.0 Control Plane (manifest + neutral /osap/v1/ fail-closed auth probes)
+python osap_verify.py control-plane https://casezero.io --level 3
+
+# Verify an osap.receipt.v1 Trust Receipt and its SHA-256 tamper-evidence digest
+python osap_verify.py receipt path/to/trust-receipt.json
 ```
 
 ## Use as a GitHub Action in Your Agent Repository
