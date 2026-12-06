@@ -66,10 +66,10 @@ class TestOsapConformance(unittest.TestCase):
             "tenant_id": "t1",
             "case_reference": "INC0042",
             "zero_standing_saas_write_keys": True,
-            "identity_and_approval": {"approver": "jane.smith@contoso.com", "write_auth_mode": "hybrid_obo"},
+            "identity_and_approval": {"approver": "jane.smith@contoso.com", "write_auth_mode": "delegated_obo"},
             "external_agent_governance": {"consultations_count": 1, "total_egress_redactions": 2, "prompt_injections_quarantined": 0},
             "fencing": {"highest_fence_version": 3, "competing_writes_blocked": 1},
-            "execution": {"runner_jobs": [], "rollback_tokens": ["rbtok_abc"]},
+            "execution": {"runner_jobs": [], "rollback_tokens": ["rb_tok_001"]},
             "independent_verification": {"passed": True, "status": "passed", "verified_at": "2026-12-03T00:00:00Z"},
         }
         sha = hashlib.sha256(json.dumps(core, sort_keys=True, default=str).encode("utf-8")).hexdigest()
@@ -97,10 +97,10 @@ class TestOsapConformance(unittest.TestCase):
                 "executed_proposals_without_runner_job": [],
                 "agents_with_direct_cloud_credentials": [],
             },
-            "identity_and_approval": {"approver": "jane.smith@contoso.com", "write_auth_mode": "hybrid_obo", "approval_grant_id": "prop_1"},
+            "identity_and_approval": {"approver": "jane.smith@contoso.com", "write_auth_mode": "delegated_obo", "approval_grant_id": "prop_1"},
             "external_agent_governance": {"consultations_count": 1, "total_egress_redactions": 2, "prompt_injections_quarantined": 0, "action_proposals": [], "continuity_capsules": []},
             "fencing": {"highest_fence_version": 4, "competing_writes_blocked": 1},
-            "execution": {"runner_jobs": [{"job_id": "rjob_1", "fence_version": 4}]},
+            "execution": {"runner_jobs": [{"job_id": "job_001", "fence_version": 4}]},
             "independent_verification": {"passed": True, "status": "verified", "verified_at": 1733200000.0, "records": []},
         }
         sha = hashlib.sha256(json.dumps(core, sort_keys=True, default=str).encode("utf-8")).hexdigest()
