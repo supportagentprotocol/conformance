@@ -30,6 +30,8 @@ python osap_verify.py receipt path/to/trust-receipt.json
 
 ## Checks Enforced
 
-* `OSAP-001..008` (Level 1): Spec version, required fields, approved provider, per-agent OIDC/HMAC auth, HTTPS & SSRF/metadata protection, data residency, typed capabilities (zero raw shell), and canonical SHA-256 `manifest_fingerprint` drift check.
+* `OSAP-001..008` (Level 1): Spec version, required fields, approved provider (including `webhook_rest`), per-agent OIDC/HMAC/token auth (`per_agent_token`), HTTPS & SSRF/metadata protection, data residency, typed capabilities (zero raw shell), and canonical SHA-256 `manifest_fingerprint` drift check.
 * `OSAP-009..011` (Level 2): `zero_direct_write` posture, `<1s` kill-switch compliance (`403 CONTAINED`), explicit least-privilege `allowed_resources` scope.
 * `OSAP-012..013` (Level 3): Mid-incident Continuity Capsule BCDR support and Level 3 attestation.
+* `OSAP-014a..014d` (`receipt` command): `osap.receipt.v1` schema completeness, SHA-256 tamper-evidence verification, and internal honesty checks across `signed`/`integrity` and `write_path`.
+* `OSAP-CP-001..004` (`control-plane` command): Live adversarial unauthenticated probes verifying fail-closed `401`/`403` enforcement across `/actions/propose`, `/leases/acquire`, `/cases/{ref}/context`, and `/receipts/{ref}`.

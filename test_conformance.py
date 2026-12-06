@@ -80,6 +80,50 @@ class TestOsapConformance(unittest.TestCase):
         self.assertEqual(tampered["overall_status"], "FAIL")
         self.assertIn("OSAP-014c", {c["id"] for c in tampered["checks"] if c["status"] == "FAIL"})
 
+    def test_honest_write_path_trust_receipt_and_contradiction_detection(self):
+        import hashlib
+        from osap_verify import verify_trust_receipt
+
+        core = {
+            "receipt_version": "osap.receipt.v1",
+            "tenant_id": "t1",
+            "case_reference": "INC0043",
+            "signed": False,
+            "integrity": "sha256_digest_only",
+            "write_path": {
+                "all_writes_via_runner": True,
+                "runner_jobs_with_fence": 1,
+                "executed_proposals": 1,
+                "executed_proposals_without_runner_job": [],
+                "agents_with_direct_cloud_credentials": [],
+            },
+            "identity_and_approval": {"approver": "jane.smith@contoso.com", "write_auth_mode": "hybrid_obo", "approval_grant_id": "prop_1"},
+            "external_agent_governance": {"consultations_count": 1, "total_egress_redactions": 2, "prompt_injections_quarantined": 0, "action_proposals": [], "continuity_capsules": []},
+            "fencing": {"highest_fence_version": 4, "competing_writes_blocked": 1},
+            "execution": {"runner_jobs": [{"job_id": "rjob_1", "fence_version": 4}]},
+            "independent_verification": {"passed": True, "status": "verified", "verified_at": 1733200000.0, "records": []},
+        }
+        sha = hashlib.sha256(json.dumps(core, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        ok = verify_trust_receipt({**core, "receipt_sha256": sha})
+        self.assertEqual(ok["overall_status"], "PASS", ok)
+
+        dishonest_core = {
+            **core,
+            "write_path": {**core["write_path"], "agents_with_direct_cloud_credentials": ["legacy-bot"]},
+        }
+        d_sha = hashlib.sha256(json.dumps(dishonest_core, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        bad = verify_trust_receipt({**dishonest_core, "receipt_sha256": d_sha})
+        self.assertEqual(bad["overall_status"], "FAIL")
+        self.assertIn("OSAP-014d", {c["id"] for c in bad["checks"] if c["status"] == "FAIL"})
+
+    def test_webhook_rest_provider_and_per_agent_token_auth_pass_level_2(self):
+        manifest = json.loads((HERE / "sample-manifest.json").read_text(encoding="utf-8"))
+        manifest["provider"] = "webhook_rest"
+        manifest["auth_mode"] = "per_agent_token"
+        manifest["manifest_fingerprint"] = compute_manifest_fingerprint(manifest)
+        report = verify_manifest(manifest, target_level=2)
+        self.assertEqual(report["overall_status"], "PASS", report)
+
 
 if __name__ == "__main__":
     unittest.main()

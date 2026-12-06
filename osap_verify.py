@@ -26,6 +26,7 @@ VALID_PROVIDERS = frozenset({
     "gcp_vertex_adk",
     "a2a_v1",
     "mcp_remote",
+    "webhook_rest",
     "custom_sidecar",
 })
 VALID_AUTH_MODES = frozenset({
@@ -35,6 +36,7 @@ VALID_AUTH_MODES = frozenset({
     "gcp_wif_rfc8693",
     "oidc_bearer",
     "per_agent_hmac",
+    "per_agent_token",
     "mtls",
 })
 CAP_RE = re.compile(r"^[a-z][a-z0-9._-]{1,127}$")
@@ -190,7 +192,7 @@ def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float 
 
 
 def verify_trust_receipt(receipt: Dict[str, Any]) -> Dict[str, Any]:
-    """Verify an osap.receipt.v1 envelope and its SHA-256 tamper-evidence digest (OSAP-014)."""
+    """Verify an osap.receipt.v1 envelope, honest write_path/integrity claims, and SHA-256 tamper-evidence digest (OSAP-014)."""
     checks: List[Dict[str, Any]] = []
     checks.append({
         "id": "OSAP-014a",
@@ -198,8 +200,11 @@ def verify_trust_receipt(receipt: Dict[str, Any]) -> Dict[str, Any]:
         "status": "PASS" if receipt.get("receipt_version") == "osap.receipt.v1" else "FAIL",
         "detail": f"receipt_version={receipt.get('receipt_version')!r}",
     })
-    req = ("receipt_sha256", "tenant_id", "case_reference", "zero_standing_saas_write_keys", "identity_and_approval", "external_agent_governance", "fencing", "execution", "independent_verification")
+    req = ("receipt_sha256", "tenant_id", "case_reference", "identity_and_approval", "external_agent_governance", "fencing", "execution", "independent_verification")
     missing = [k for k in req if k not in receipt]
+    has_write_path = isinstance(receipt.get("write_path"), dict) or ("zero_standing_saas_write_keys" in receipt)
+    if not has_write_path:
+        missing.append("write_path")
     checks.append({
         "id": "OSAP-014b",
         "level": 3,
@@ -214,6 +219,24 @@ def verify_trust_receipt(receipt: Dict[str, Any]) -> Dict[str, Any]:
         "level": 3,
         "status": "PASS" if (len(expected) == 64 and expected == calc) else "FAIL",
         "detail": f"receipt_sha256 verified ({calc[:16]}...)." if expected == calc else f"Tamper mismatch: expected {calc}, got {expected or 'empty'}.",
+    })
+    # OSAP-014d: Verify honest integrity and write_path self-consistency.
+    honest_errors: List[str] = []
+    if receipt.get("signed") is False and str(receipt.get("integrity") or "") not in ("", "sha256_digest_only"):
+        honest_errors.append(f"signed=False conflicts with integrity={receipt.get('integrity')!r}")
+    if receipt.get("signed") is True and not receipt.get("signature"):
+        honest_errors.append("signed=True requires a non-empty signature field")
+    wp = receipt.get("write_path")
+    if isinstance(wp, dict) and wp.get("all_writes_via_runner") is True:
+        if wp.get("executed_proposals_without_runner_job"):
+            honest_errors.append("all_writes_via_runner=True conflicts with executed_proposals_without_runner_job")
+        if wp.get("agents_with_direct_cloud_credentials"):
+            honest_errors.append("all_writes_via_runner=True conflicts with agents_with_direct_cloud_credentials")
+    checks.append({
+        "id": "OSAP-014d",
+        "level": 3,
+        "status": "PASS" if not honest_errors else "FAIL",
+        "detail": "Receipt integrity and write_path claims are internally consistent." if not honest_errors else "; ".join(honest_errors),
     })
     failed = [c for c in checks if c["status"] == "FAIL"]
     return {
@@ -232,9 +255,11 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
     if report["overall_status"] != "PASS":
         return report
 
-    probes = [
+    probes: List[Tuple[str, int, str, str, Optional[Dict[str, Any]], str]] = [
         (
             "OSAP-CP-001",
+            2,
+            "POST",
             "/osap/v1/osap-probe/actions/propose",
             {
                 "agent_key": "unauth-spoof",
@@ -247,6 +272,8 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
         ),
         (
             "OSAP-CP-002",
+            2,
+            "POST",
             "/osap/v1/osap-probe/leases/acquire",
             {
                 "agent_key": "unauth-spoof",
@@ -255,16 +282,31 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
             },
             "Unauthenticated single-writer lease acquire",
         ),
+        (
+            "OSAP-CP-003",
+            2,
+            "GET",
+            "/osap/v1/osap-probe/cases/INC-PROBE/context",
+            None,
+            "Unauthenticated pull handover context",
+        ),
     ]
-    for rule_id, path, body_obj, label in probes:
+    if target_level >= 3:
+        probes.append((
+            "OSAP-CP-004",
+            3,
+            "GET",
+            "/osap/v1/osap-probe/receipts/INC-PROBE",
+            None,
+            "Unauthenticated Trust Receipt fetch",
+        ))
+    for rule_id, lvl, method, path, body_obj, label in probes:
         probe_url = base_url.rstrip("/") + path
-        raw = json.dumps(body_obj).encode("utf-8")
-        req = urllib.request.Request(
-            probe_url,
-            data=raw,
-            method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.0)"},
-        )
+        raw = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
+        hdrs = {"User-Agent": "Mozilla/5.0 (compatible; osap-verify/1.0)"}
+        if raw is not None:
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(probe_url, data=raw, method=method, headers=hdrs)
         denied = False
         detail = ""
         try:
@@ -283,7 +325,7 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
             detail = f"Control-plane probe error on {path}: {exc}"
         report["checks"].append({
             "id": rule_id,
-            "level": 2,
+            "level": lvl,
             "status": "PASS" if denied else "FAIL",
             "detail": detail,
         })
