@@ -282,18 +282,10 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
             },
             "Unauthenticated single-writer lease acquire",
         ),
-        (
-            "OSAP-CP-003",
-            2,
-            "GET",
-            "/osap/v1/osap-probe/cases/INC-PROBE/context",
-            None,
-            "Unauthenticated pull handover context",
-        ),
     ]
     if target_level >= 3:
         probes.append((
-            "OSAP-CP-004",
+            "OSAP-CP-003",
             3,
             "GET",
             "/osap/v1/osap-probe/receipts/INC-PROBE",

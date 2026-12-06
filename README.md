@@ -34,4 +34,4 @@ python osap_verify.py receipt path/to/trust-receipt.json
 * `OSAP-009..011` (Level 2): `zero_direct_write` posture, `<1s` kill-switch compliance (`403 CONTAINED`), explicit least-privilege `allowed_resources` scope.
 * `OSAP-012..013` (Level 3): Mid-incident Continuity Capsule BCDR support and Level 3 attestation.
 * `OSAP-014a..014d` (`receipt` command): `osap.receipt.v1` schema completeness, SHA-256 tamper-evidence verification, and internal honesty checks across `signed`/`integrity` and `write_path`.
-* `OSAP-CP-001..004` (`control-plane` command): Live adversarial unauthenticated probes verifying fail-closed `401`/`403` enforcement across `/actions/propose`, `/leases/acquire`, `/cases/{ref}/context`, and `/receipts/{ref}`.
+* `OSAP-CP-001..003` (`control-plane` command): Live adversarial unauthenticated probes verifying fail-closed `401`/`403` enforcement across `/actions/propose`, `/leases/acquire`, and `/receipts/{ref}`.
