@@ -124,6 +124,52 @@ class TestOsapConformance(unittest.TestCase):
         report = verify_manifest(manifest, target_level=2)
         self.assertEqual(report["overall_status"], "PASS", report)
 
+    def test_a_permit_answer_must_not_contradict_itself(self):
+        from osap_verify import may_change_now, verify_permit_status
+
+        opened = {"permit_id": "prm_1", "state": "open", "may_change_now": True, "change": "restart orders-api", "target_resource": "orders-api", "arguments": {}, "next": "Make this one change, then call osap_report_done.", "until": "2026-12-25T10:10:00Z"}
+        waiting = {**opened, "state": "waiting_for_approval", "may_change_now": False}
+        waiting.pop("until")
+        for good in (opened, waiting, {**waiting, "state": "finished", "outcome": "as_approved"}):
+            self.assertEqual(verify_permit_status(good)["overall_status"], "PASS", good)
+        no_end = {k: v for k, v in opened.items() if k != "until"}
+        for bad in ({**waiting, "may_change_now": True}, {**opened, "may_change_now": False}, no_end, {**opened, "until": "2026-12-25T10:10:00"}, {**opened, "outcome": "as_approved"},
+                    {**waiting, "state": "approved"}, {**opened, "access_token": "x"}, {**waiting, "outcome": "fine"}, {}):
+            self.assertEqual(verify_permit_status(bad)["overall_status"], "FAIL", bad)
+
+        end = 1798193400.0                                 # 2026-12-25T10:10:00Z
+        self.assertTrue(may_change_now(opened, end - 1))
+        self.assertFalse(may_change_now(opened, end))      # the time is over
+        self.assertFalse(may_change_now(waiting, end - 1))
+        self.assertFalse(may_change_now(no_end, end - 1))
+
+    def test_control_plane_must_refuse_strangers_on_the_permit_addresses(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        import osap_verify
+
+        def run(code):
+            def answer(req, timeout=0):
+                where = getattr(req, "full_url", str(req))
+                if where.endswith("/.well-known/support-agent.json"):
+                    body = io.BytesIO((HERE / "sample-manifest.json").read_bytes())
+                    body.status = 200
+                    return body
+                if "/permits/" in where and code == 200:
+                    body = io.BytesIO(b"{}")
+                    body.status = 200
+                    return body
+                raise urllib.error.HTTPError(where, code if "/permits/" in where else 401, "", {}, None)
+
+            with mock.patch.object(osap_verify.urllib.request, "urlopen", answer):
+                report = osap_verify.verify_control_plane("https://control-plane.example.com")
+            return {c["id"]: c["status"] for c in report["checks"] if c["id"] in ("OSAP-CP-001", "OSAP-CP-004", "OSAP-CP-005")}
+
+        for code, wanted in ((401, "PASS"), (403, "PASS"), (404, "PASS"), (200, "FAIL"), (500, "FAIL")):
+            self.assertEqual(run(code), {"OSAP-CP-001": "PASS", "OSAP-CP-004": wanted, "OSAP-CP-005": wanted}, code)
+
 
 if __name__ == "__main__":
     unittest.main()

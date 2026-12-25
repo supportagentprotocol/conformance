@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OSAP v1.0 Automated Conformance Verifier CLI (PASS/FAIL only — zero external dependencies).
+"""OSAP v1.0 / v1.1 Automated Conformance Verifier CLI (PASS/FAIL only — zero external dependencies).
 
 Usage:
   python conformance/osap_verify.py manifest examples/sample-manifest.json [--level 2]
@@ -13,8 +13,10 @@ import ipaddress
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -157,6 +159,48 @@ def validate_action_proposal_dict(proposal: Dict[str, Any]) -> Tuple[bool, str]:
     return True, "Valid propose-only bounded action."
 
 
+PERMIT_STATES = ("waiting_for_approval", "opening", "open", "closing", "closed", "finished", "refused", "expired", "failed", "stopped")
+PERMIT_OUTCOMES = ("as_approved", "nothing", "more", "unclear")
+SECRET_KEY_RE = re.compile(r"password|secret|token|private_key|access_key|credential", re.I)
+
+
+def _until(value: Any) -> Optional[float]:
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return when.timestamp() if when.tzinfo else None
+    except ValueError:
+        return None
+
+
+def verify_permit_status(status: Dict[str, Any]) -> Dict[str, Any]:
+    """OSAP-015: the answer about a permit is complete and does not contradict itself (v1.1, section 1)."""
+    errors: List[str] = [f"{k} is missing" for k in ("permit_id", "state", "may_change_now", "change", "target_resource", "next") if status.get(k) in (None, "")]
+    state, may = status.get("state"), status.get("may_change_now")
+    if state not in PERMIT_STATES:
+        errors.append(f"unknown state {state!r}")
+    if not isinstance(may, bool) or may != (state == "open"):
+        errors.append(f"may_change_now={may!r} does not fit state={state!r}")
+    if state == "open" and _until(status.get("until")) is None:
+        errors.append("an open permit needs 'until' with a time zone")
+    if status.get("outcome") not in (None, *PERMIT_OUTCOMES):
+        errors.append(f"unknown outcome {status.get('outcome')!r}")
+    if status.get("outcome") and state in ("waiting_for_approval", "opening", "open"):
+        errors.append(f"an outcome before the permit is closed (state={state!r})")
+    secrets = sorted(k for k in status if SECRET_KEY_RE.search(str(k)))
+    if secrets:
+        errors.append(f"a permit never carries credentials: {', '.join(secrets)}")
+    return {
+        "osap_version": "1.1", "target_level": 2, "overall_status": "FAIL" if errors else "PASS", "passed_count": int(not errors), "failed_count": int(bool(errors)),
+        "checks": [{"id": "OSAP-015", "level": 2, "status": "FAIL" if errors else "PASS", "detail": "; ".join(errors) or f"Permit answer is complete and consistent (state={state!r})."}],
+    }
+
+
+def may_change_now(status: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """The rule for the agent: change something only while its own permit is open."""
+    until = _until(status.get("until"))
+    return status.get("may_change_now") is True and status.get("state") == "open" and until is not None and (time.time() if now is None else now) < until
+
+
 def verify_live_endpoint(base_url: str, target_level: int = 2, timeout_s: float = 10.0) -> Dict[str, Any]:
     """Fetch /.well-known/support-agent.json from a live HTTPS agent endpoint and run OSAP verification."""
     ok_ep, ep_msg = _check_https_non_ssrf(base_url)
@@ -292,6 +336,11 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
             None,
             "Unauthenticated Trust Receipt fetch",
         ))
+    # Permits are optional in v1.1. A control plane without them answers 404, which is fine here and nowhere else.
+    probes += [
+        ("OSAP-CP-004", 2, "GET", "/osap/v1/osap-probe/permits/osap-probe", None, "Unauthenticated permit status"),
+        ("OSAP-CP-005", 2, "POST", "/osap/v1/osap-probe/permits/osap-probe/done", {"note": "probe"}, "Unauthenticated end of a permit"),
+    ]
     for rule_id, lvl, method, path, body_obj, label in probes:
         probe_url = base_url.rstrip("/") + path
         raw = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
@@ -312,6 +361,8 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
                 f"{label} enforced fail-closed auth (HTTP {exc.code})."
                 if denied else f"Expected HTTP 401/403 on {path}, got HTTP {exc.code}."
             )
+            if exc.code == 404 and rule_id in ("OSAP-CP-004", "OSAP-CP-005"):
+                denied, detail = True, "This control plane offers no permits (HTTP 404). They are optional."
         except Exception as exc:
             denied = False
             detail = f"Control-plane probe error on {path}: {exc}"
@@ -330,7 +381,7 @@ def verify_control_plane(base_url: str, target_level: int = 3, timeout_s: float 
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="OSAP v1.0 Conformance Verifier")
+    p = argparse.ArgumentParser(description="OSAP v1.0 / v1.1 Conformance Verifier")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pm = sub.add_parser("manifest", help="Verify a local support-agent.json manifest file")
@@ -352,6 +403,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     pr.add_argument("path", help="Path to JSON Trust Receipt file")
     pr.add_argument("--json-out", default="")
 
+    ps = sub.add_parser("permit", help="Verify an answer of osap_permit_status (v1.1), saved as JSON")
+    ps.add_argument("path", help="Path to JSON permit status file")
+    ps.add_argument("--json-out", default="")
+
     args = p.parse_args(argv)
     if args.cmd == "manifest":
         data = json.loads(Path(args.path).read_text(encoding="utf-8"))
@@ -359,6 +414,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.cmd == "receipt":
         data = json.loads(Path(args.path).read_text(encoding="utf-8"))
         report = verify_trust_receipt(data)
+    elif args.cmd == "permit":
+        report = verify_permit_status(json.loads(Path(args.path).read_text(encoding="utf-8")))
     elif args.cmd == "control-plane":
         report = verify_control_plane(args.url, target_level=args.level)
     else:
@@ -367,7 +424,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print(f"OSAP v1.0 Conformance Report (Level {report['target_level']}): {report['overall_status']} ({report['passed_count']} passed, {report['failed_count']} failed)")
+    print(f"OSAP v{report['osap_version']} Conformance Report (Level {report['target_level']}): {report['overall_status']} ({report['passed_count']} passed, {report['failed_count']} failed)")
     for chk in report["checks"]:
         print(f"  [{chk['status']}] {chk['id']} (L{chk['level']}): {chk['detail']}")
     return 0 if report["overall_status"] == "PASS" else 1
